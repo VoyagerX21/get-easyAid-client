@@ -23,87 +23,135 @@ export default function Main() {
   const [hasSearched, setHasSearched] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
 
+  // Pagination state
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [isFetchingMore, setIsFetchingMore] = useState(false);
+  const [totalResults, setTotalResults] = useState(0);
+
   const [loading, setLoading] = useState(false);
   const [loadingMessageIndex, setLoadingMessageIndex] = useState(0);
 
   const inputRef = useRef(null);
   const dropdownRef = useRef(null);
   const debounceRef = useRef(null);
+  const abortControllerRef = useRef(null);
 
-  const searchCourses = useCallback(async (searchText) => {
-    if (!searchText.trim()) {
-      setResults([]);
-      setHasSearched(false);
-      setShowDropdown(false);
-      setIsSearching(false);
-      return;
-    }
-
-    setIsSearching(true);
-    try {
-      const apiUrl = window.__ENV__?.VITE_API_URL || "";
-      const res = await fetch(
-        `${apiUrl}/search?query=${encodeURIComponent(searchText)}`
-      );
-
-      const data = await res.json();
-      if (data.success) {
-        setResults(data.results || []);
-        setHasSearched(true);
-        setShowDropdown(true);
-        setHighlight(-1);
+  const searchCourses = useCallback(
+    async (searchText, targetPage = 1, append = false) => {
+      if (!searchText.trim()) {
+        setResults([]);
+        setHasSearched(false);
+        setShowDropdown(false);
+        setIsSearching(false);
+        setIsFetchingMore(false);
+        setHasMore(false);
+        setTotalResults(0);
+        return;
       }
-    } catch (err) {
-      console.error("Search error:", err);
-      addToast("Failed to search courses. Please check connection.", "error");
-    } finally {
-      setIsSearching(false);
-    }
-  }, [addToast]);
 
-  const select = useCallback(async (item) => {
-    setQuery(item.title);
-    setShowDropdown(false);
+      if (!append && abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
 
-    try {
-      setLoadingMessageIndex(0);
-      setLoading(true);
-
-      const apiUrl = window.__ENV__?.VITE_API_URL || "";
-      const res = await fetch(`${apiUrl}/submit`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ obj: item }),
-      });
-
-      const data = await res.json();
-      if (data.success) {
-        navigate("/details", { state: data });
+      const controller = new AbortController();
+      if (!append) {
+        abortControllerRef.current = controller;
+        setIsSearching(true);
       } else {
-        addToast(data.message || "Failed to load course details", "error");
+        setIsFetchingMore(true);
       }
-    } catch {
-      addToast("Network error communicating with server", "error");
-    } finally {
-      setLoading(false);
-    }
-  }, [navigate, addToast]);
 
+      try {
+        const apiUrl = window.__ENV__?.VITE_API_URL || "";
+        const res = await fetch(
+          `${apiUrl}/search?query=${encodeURIComponent(searchText)}&page=${targetPage}&limit=10`,
+          { signal: controller.signal }
+        );
+
+        const data = await res.json();
+        if (data.success) {
+          const newItems = data.results || [];
+          if (append) {
+            setResults((prev) => [...prev, ...newItems]);
+          } else {
+            setResults(newItems);
+            setHighlight(-1);
+            setHasSearched(true);
+            setShowDropdown(true);
+          }
+          setPage(data.metadata?.page || targetPage);
+          setHasMore(Boolean(data.metadata?.has_next));
+          setTotalResults(data.metadata?.total || 0);
+        }
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          console.error("Search error:", err);
+          addToast("Failed to search courses. Please check connection.", "error");
+        }
+      } finally {
+        if (append) {
+          setIsFetchingMore(false);
+        } else {
+          setIsSearching(false);
+        }
+      }
+    },
+    [addToast]
+  );
+
+  const select = useCallback(
+    async (item) => {
+      setQuery(item.title);
+      setShowDropdown(false);
+
+      try {
+        setLoadingMessageIndex(0);
+        setLoading(true);
+
+        const apiUrl = window.__ENV__?.VITE_API_URL || "";
+        const res = await fetch(`${apiUrl}/submit`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ obj: item }),
+        });
+
+        const data = await res.json();
+        if (data.success) {
+          navigate("/details", { state: data });
+        } else {
+          addToast(data.message || "Failed to load course details", "error");
+        }
+      } catch {
+        addToast("Network error communicating with server", "error");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [navigate, addToast]
+  );
+
+  // Debounced search when query changes
   useEffect(() => {
     if (!query.trim()) {
+      if (abortControllerRef.current) abortControllerRef.current.abort();
       setResults([]);
       setShowDropdown(false);
+      setHasSearched(false);
+      setHasMore(false);
+      setTotalResults(0);
       return;
     }
 
     clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => {
-      searchCourses(query);
+      searchCourses(query, 1, false);
     }, 350);
 
     return () => clearTimeout(debounceRef.current);
   }, [query, searchCourses]);
 
+  // Loading message animation
   useEffect(() => {
     if (!loading) {
       setLoadingMessageIndex(0);
@@ -117,11 +165,24 @@ export default function Main() {
     return () => clearInterval(intervalId);
   }, [loading]);
 
+  // Handle dropdown infinite scroll
+  const handleDropdownScroll = useCallback(() => {
+    if (!dropdownRef.current || !hasMore || isFetchingMore || isSearching) return;
+
+    const { scrollTop, scrollHeight, clientHeight } = dropdownRef.current;
+    if (scrollHeight - scrollTop - clientHeight < 40) {
+      searchCourses(query, page + 1, true);
+    }
+  }, [hasMore, isFetchingMore, isSearching, query, page, searchCourses]);
+
   // Keyboard navigation & global shortcuts (/ or Cmd+K)
   useEffect(() => {
     const handleKeys = (e) => {
       // Focus search input on '/' or 'Cmd+K' / 'Ctrl+K' when not in input
-      if ((e.key === "/" || ((e.metaKey || e.ctrlKey) && e.key === "k")) && document.activeElement !== inputRef.current) {
+      if (
+        (e.key === "/" || ((e.metaKey || e.ctrlKey) && e.key === "k")) &&
+        document.activeElement !== inputRef.current
+      ) {
         e.preventDefault();
         inputRef.current?.focus();
         return;
@@ -133,7 +194,14 @@ export default function Main() {
         setShowDropdown(false);
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setHighlight((h) => Math.min(h + 1, results.length - 1));
+        setHighlight((h) => {
+          const nextHighlight = Math.min(h + 1, results.length - 1);
+          // Pre-fetch next page if approaching end of loaded items
+          if (nextHighlight >= results.length - 2 && hasMore && !isFetchingMore && !isSearching) {
+            searchCourses(query, page + 1, true);
+          }
+          return nextHighlight;
+        });
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setHighlight((h) => Math.max(h - 1, 0));
@@ -145,8 +213,9 @@ export default function Main() {
 
     document.addEventListener("keydown", handleKeys);
     return () => document.removeEventListener("keydown", handleKeys);
-  }, [results, highlight, showDropdown, select]);
+  }, [results, highlight, showDropdown, select, hasMore, isFetchingMore, isSearching, query, page, searchCourses]);
 
+  // Click outside to close dropdown
   useEffect(() => {
     const clickOutside = (e) => {
       if (
@@ -210,10 +279,15 @@ export default function Main() {
             </div>
 
             {showDropdown && results.length > 0 && (
-              <div className="search-results-dropdown" ref={dropdownRef}>
+              <div
+                className="search-results-dropdown"
+                ref={dropdownRef}
+                onScroll={handleDropdownScroll}
+                role="listbox"
+              >
                 {results.map((item, i) => (
                   <div
-                    key={item.FIELD1 || i}
+                    key={item.id || item.FIELD1 || `${item.title}-${i}`}
                     className={`search-result-item ${
                       highlight === i ? "highlighted" : ""
                     }`}
@@ -222,11 +296,24 @@ export default function Main() {
                     aria-selected={highlight === i}
                   >
                     <div className="search-result-title">{item.title}</div>
-                    {item.Organization && (
-                      <span className="search-result-org">{item.Organization}</span>
+                    {(item.org || item.Organization) && (
+                      <span className="search-result-org">{item.org || item.Organization}</span>
                     )}
                   </div>
                 ))}
+
+                {isFetchingMore && (
+                  <div className="search-dropdown-loading-more">
+                    <Loader2 size={16} className="saas-loader-spinner" />
+                    <span>Loading more courses...</span>
+                  </div>
+                )}
+
+                {totalResults > 0 && (
+                  <div className="search-dropdown-footer">
+                    Showing {results.length} of {totalResults} courses
+                  </div>
+                )}
               </div>
             )}
 
